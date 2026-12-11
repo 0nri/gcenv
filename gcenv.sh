@@ -6,7 +6,7 @@
 # License: MIT
 
 # gcenv version — bumped on every release using semver (MAJOR.MINOR.PATCH)
-GCENV_VERSION="0.1.1"
+GCENV_VERSION="0.1.2"
 
 # Installation root — the directory where gcenv.sh lives.
 # Defaults to ~/.gcenv (the installer default). Override if you installed
@@ -489,8 +489,13 @@ _gcenv_list() {
 # _gcenv_status — show details of the currently active environment.
 _gcenv_status() {
   if [ -z "${GCENV_ACTIVE:-}" ]; then
+    local sys_default=""
+    sys_default=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 ) || sys_default=""
     echo "No gcenv environment active in this shell."
+    echo "System default: ${sys_default:-(unknown)}"
     echo "Run 'gcenv use <name>' or 'gcenv list' to see available environments."
+    echo ""
+    command gcloud config list 2>/dev/null || true
     return 0
   fi
 
