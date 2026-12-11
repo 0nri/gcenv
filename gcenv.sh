@@ -6,7 +6,7 @@
 # License: MIT
 
 # gcenv version — bumped on every release using semver (MAJOR.MINOR.PATCH)
-GCENV_VERSION="0.1.0"
+GCENV_VERSION="0.1.1"
 
 # Installation root — the directory where gcenv.sh lives.
 # Defaults to ~/.gcenv (the installer default). Override if you installed
@@ -31,12 +31,21 @@ _gcenv_validate_name() {
 }
 
 # _gcenv_config_value — wraps gcloud config get-value.
+# Usage: _gcenv_config_value <property> [configuration]
 # gcloud prints the literal string "(unset)" when a property has no value;
 # naive variable assignment would capture this and corrupt subsequent
-# gcloud config set calls. This helper normalises it to an empty string.
+# gcloud config set calls. This helper normalises it to an empty string,
+# and guards against non-zero exits (|| val="") so callers under `set -e`
+# do not abort.
 _gcenv_config_value() {
-  local val
-  val=$(gcloud config get-value "$1" 2>/dev/null)
+  local prop="$1"
+  local cfg="${2:-}"
+  local val=""
+  if [ -n "$cfg" ]; then
+    val=$(command gcloud config get-value "$prop" --configuration="$cfg" 2>/dev/null) || val=""
+  else
+    val=$(command gcloud config get-value "$prop" 2>/dev/null) || val=""
+  fi
   [ "$val" = "(unset)" ] && val=""
   printf '%s' "$val"
 }
@@ -58,7 +67,7 @@ _gcenv_install_file() {
 _gcenv_restore_global_active_config() {
   local prev="${1:-}"
   [ -z "$prev" ] && return 0
-  (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations activate "$prev") >/dev/null 2>&1 || true
+  (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations activate "$prev") >/dev/null 2>&1 || true
 }
 
 # _gcenv_update — pull the latest gcenv code from git and re-source.
@@ -166,11 +175,11 @@ _gcenv_init() {
   # gcloud config configurations create silently changes the on-disk active
   # marker; we restore it immediately after so other terminals/IDEs stay put.
   local prev_global
-  prev_global=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 )
+  prev_global=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 )
 
   # 1. Create the gcloud configuration if it doesn't exist
-  if ! gcloud config configurations describe "$name" >/dev/null 2>&1; then
-    gcloud config configurations create "$name"
+  if ! command gcloud config configurations describe "$name" >/dev/null 2>&1; then
+    command gcloud config configurations create "$name"
     echo "Created gcloud configuration: $name"
   else
     echo "Configuration '$name' already exists."
@@ -186,7 +195,7 @@ _gcenv_init() {
 
   # 3. Set project if provided
   if [ -n "$project" ]; then
-    gcloud config set project "$project"
+    command gcloud config set project "$project" --configuration="$name"
   fi
 
   # 4. Authenticate or skip for SA key path.
@@ -215,7 +224,7 @@ _gcenv_import() {
   fi
   _gcenv_validate_name "$name" || return 1
 
-  if gcloud config configurations describe "$name" >/dev/null 2>&1; then
+  if command gcloud config configurations describe "$name" >/dev/null 2>&1; then
     echo "Error: configuration '$name' already exists. Choose a different name." >&2
     return 1
   fi
@@ -230,17 +239,17 @@ _gcenv_import() {
 
   # Read current state using _gcenv_config_value to handle (unset) properties cleanly
   local project account region zone
-  project=$(_gcenv_config_value project)
-  account=$(_gcenv_config_value account)
-  region=$(_gcenv_config_value compute/region)
-  zone=$(_gcenv_config_value compute/zone)
+  project=$(_gcenv_config_value project "${GCENV_ACTIVE:-}")
+  account=$(_gcenv_config_value account "${GCENV_ACTIVE:-}")
+  region=$(_gcenv_config_value compute/region "${GCENV_ACTIVE:-}")
+  zone=$(_gcenv_config_value compute/zone "${GCENV_ACTIVE:-}")
 
   # Save the on-disk active config so non-gcenv shells are unaffected.
   local prev_global
-  prev_global=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 )
+  prev_global=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 )
 
   # Create new named configuration
-  gcloud config configurations create "$name"
+  command gcloud config configurations create "$name"
 
   # Restore the global on-disk active config immediately so non-gcenv shells
   # are not affected by the create command's side effect.
@@ -250,10 +259,10 @@ _gcenv_import() {
   export CLOUDSDK_ACTIVE_CONFIG_NAME="$name"
 
   # Copy non-empty properties into the new config
-  [ -n "$project" ] && gcloud config set project "$project"
-  [ -n "$account" ] && gcloud config set account "$account"
-  [ -n "$region" ]  && gcloud config set compute/region "$region"
-  [ -n "$zone" ]    && gcloud config set compute/zone "$zone"
+  [ -n "$project" ] && command gcloud config set project "$project" --configuration="$name"
+  [ -n "$account" ] && command gcloud config set account "$account" --configuration="$name"
+  [ -n "$region" ]  && command gcloud config set compute/region "$region" --configuration="$name"
+  [ -n "$zone" ]    && command gcloud config set compute/zone "$zone" --configuration="$name"
 
   # Copy existing ADC if present, atomically with 600 permissions
   local adc_dir="$HOME/.config/gcenv/adc"
@@ -274,6 +283,7 @@ _gcenv_import() {
   echo "✅ Imported current state as '$name'"
   [ -n "$project" ] && echo "   Project: $project"
   [ -n "$account" ] && echo "   Account: $account"
+  return 0
 }
 
 # _gcenv_use — activate a named environment in the current shell.
@@ -286,7 +296,7 @@ _gcenv_use() {
   fi
   _gcenv_validate_name "$name" || return 1
 
-  if ! gcloud config configurations describe "$name" >/dev/null 2>&1; then
+  if ! command gcloud config configurations describe "$name" >/dev/null 2>&1; then
     echo "Error: gcloud configuration '$name' does not exist." >&2
     echo "Run 'gcenv init $name' to create it, or 'gcenv list' to see available environments." >&2
     return 1
@@ -334,15 +344,15 @@ _gcenv_login() {
   echo "ℹ️  This will open your browser twice: once for gcloud CLI, once for ADC."
   echo ""
   echo "🔑 Authenticating gcloud CLI for '$env_name'..."
-  gcloud auth login || return 1
+  command gcloud auth login --configuration="$env_name" || return 1
 
   # Step 2: Anchor the newly authenticated account to this configuration.
   # Use gcloud auth list (not gcloud config get-value account) because config
   # get-value reads the old property value; it is not updated by auth login.
   local account
-  account=$(gcloud auth list --filter='status:ACTIVE' --format='value(account)' 2>/dev/null | head -1)
+  account=$(command gcloud auth list --configuration="$env_name" --filter='status:ACTIVE' --format='value(account)' 2>/dev/null | head -1)
   if [ -n "$account" ]; then
-    gcloud config set account "$account"
+    command gcloud config set account "$account" --configuration="$env_name"
     echo "   Account: $account"
   fi
 
@@ -351,7 +361,7 @@ _gcenv_login() {
   echo ""
   echo "🔑 Generating Application Default Credentials... (browser open #2)"
   local project
-  project=$(_gcenv_config_value project)
+  project=$(_gcenv_config_value project "$env_name")
 
   # Backup the global ADC so we can restore it after — this keeps IDEs and
   # non-gcenv shells pointing at whatever credentials they had before.
@@ -371,9 +381,9 @@ _gcenv_login() {
 
   local adc_login_ok=true
   if [ -n "$project" ]; then
-    gcloud auth application-default login --project "$project" || adc_login_ok=false
+    command gcloud auth application-default login --project "$project" --configuration="$env_name" || adc_login_ok=false
   else
-    gcloud auth application-default login || adc_login_ok=false
+    command gcloud auth application-default login --configuration="$env_name" || adc_login_ok=false
     echo "⚠️  No project set. Run 'gcloud config set project <PROJECT_ID>' and re-run 'gcenv login' to set quota project."
   fi
 
@@ -440,15 +450,17 @@ _gcenv_set_adc() {
 
 # _gcenv_list — show all environments and their ADC status.
 _gcenv_list() {
-  # When a gcenv env is active, IS_ACTIVE reflects CLOUDSDK_ACTIVE_CONFIG_NAME.
+  # When a gcenv env is active, IS_ACTIVE reflects CLOUDSDK_ACTIVE_CONFIG_NAME
+  # on unwrapped hosts, or the on-disk system default on hosts where a wrapper
+  # (e.g., ADCS) strips CLOUDSDK_* variables.
   # When no gcenv env is active, IS_ACTIVE reflects the on-disk system default —
   # gcloud always considers exactly one configuration active.
   if [ -n "${GCENV_ACTIVE:-}" ]; then
-    echo "GCP Configurations (gcenv active: $GCENV_ACTIVE):"
+    echo "GCP Configurations (gcenv active: $GCENV_ACTIVE — IS_ACTIVE may reflect system default on wrapped hosts):"
   else
     echo "GCP Configurations (no gcenv environment active — IS_ACTIVE shows system default):"
   fi
-  gcloud config configurations list
+  command gcloud config configurations list
   echo ""
   echo "ADC Files (~/.config/gcenv/adc/):"
   local adc_dir="$HOME/.config/gcenv/adc"
@@ -483,10 +495,10 @@ _gcenv_status() {
   fi
 
   echo "Environment:  $GCENV_ACTIVE"
-  echo "Config var:   CLOUDSDK_ACTIVE_CONFIG_NAME=$CLOUDSDK_ACTIVE_CONFIG_NAME"
+  echo "Config var:   CLOUDSDK_ACTIVE_CONFIG_NAME=${CLOUDSDK_ACTIVE_CONFIG_NAME:-(unset)}"
   echo "ADC:          ${GOOGLE_APPLICATION_CREDENTIALS:-(not set — run gcenv login)}"
   echo ""
-  gcloud config list 2>/dev/null
+  command gcloud config list --configuration="$GCENV_ACTIVE" 2>/dev/null
 }
 
 # _gcenv_make_default — promote the active gcenv environment to the system-wide default.
@@ -509,7 +521,7 @@ _gcenv_make_default() {
 
   # Activate on disk (in a subshell so the current shell's env var is unchanged).
   # This updates the active_config marker that non-gcenv shells read.
-  (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations activate "$name") || return 1
+  (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations activate "$name") || return 1
 
   # Copy the environment's ADC to the global location so non-gcenv shells and
   # IDEs (which read ~/.config/gcloud/application_default_credentials.json) get
@@ -557,26 +569,26 @@ _gcenv_delete() {
   # If the on-disk marker still points to the config being deleted, switch it
   # away first — otherwise gcloud refuses to delete and the failure is silent.
   local ondisk_active
-  ondisk_active=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 )
+  ondisk_active=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations list --filter='is_active=true' --format='value(name)' 2>/dev/null) | head -1 )
   if [ "$ondisk_active" = "$name" ]; then
     local fallback
-    fallback=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations list --format='value(name)' 2>/dev/null) | grep -v "^${name}$" | head -1 )
+    fallback=$( (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations list --format='value(name)' 2>/dev/null) | grep -v "^${name}$" | head -1 )
     if [ -n "$fallback" ]; then
       # Switch the on-disk active marker to another existing config.
-      (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations activate "$fallback") >/dev/null 2>&1 || true
+      (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations activate "$fallback") >/dev/null 2>&1 || true
     else
       # No other config exists (user started fresh with only gcenv configs).
       # Create 'default' so gcloud has a safe landing spot.
       # gcloud config configurations create activates the new config on disk
       # automatically, so no separate activate call is needed.
-      (unset CLOUDSDK_ACTIVE_CONFIG_NAME; gcloud config configurations create default) >/dev/null 2>&1 || true
+      (unset CLOUDSDK_ACTIVE_CONFIG_NAME; command gcloud config configurations create default) >/dev/null 2>&1 || true
     fi
   fi
 
   # --quiet suppresses the interactive confirmation prompt.
   # 2>/dev/null intentionally removed — real errors (e.g. "cannot delete the
   # active configuration") must be visible rather than silently swallowed.
-  gcloud config configurations delete "$name" --quiet || \
+  command gcloud config configurations delete "$name" --quiet || \
     echo "⚠️  gcloud configuration '$name' not found or already deleted."
   rm -f "$HOME/.config/gcenv/adc/${name}.json"
 
@@ -589,6 +601,101 @@ _gcenv_delete() {
   fi
 
   echo "✅ Deleted environment: $name"
+}
+
+# ---------------------------------------------------------------------------
+# gcloud wrapper
+# ---------------------------------------------------------------------------
+
+# Remove any pre-existing `gcloud` alias so defining `gcloud()` does not fail
+# with a parse-time syntax error when sourcing gcenv.sh.
+unalias gcloud 2>/dev/null || true
+
+# gcloud — inject --configuration="$GCENV_ACTIVE" for interactive commands.
+# Some host wrappers (e.g., Cloudtop ADCS /usr/lib/adcs/wrap.sar) strip
+# CLOUDSDK_ACTIVE_CONFIG_NAME before exec'ing /usr/bin/gcloud. Passing
+# --configuration explicitly keeps interactive gcloud commands aligned with
+# the active gcenv environment without touching the on-disk active_config.
+gcloud() {
+  # Handle zero-arg invocation separately to avoid bash 3.2 `set -u` crash on "$@".
+  if [ "$#" -eq 0 ]; then
+    command gcloud
+    return $?
+  fi
+
+  local inject=1
+  if [ -z "${GCENV_ACTIVE:-}" ]; then
+    inject=0
+  elif [ -n "${CLOUDSDK_ACTIVE_CONFIG_NAME:-}" ] && [ "$CLOUDSDK_ACTIVE_CONFIG_NAME" != "$GCENV_ACTIVE" ]; then
+    # Preserve explicit one-shot overrides like `CLOUDSDK_ACTIVE_CONFIG_NAME=other gcloud ...`
+    # on hosts that do not strip CLOUDSDK_* variables.
+    inject=0
+  fi
+
+  if [ "$inject" -eq 1 ]; then
+    # Scan args up to `--` (do not inspect remote/child flags after `--`).
+    # Skip injection for explicit --configuration flags, meta-flags, top-level
+    # help/version/init/topic/cheat-sheet, and `gcloud config configurations ...`.
+    local arg pos_count=0 pos1="" skip_next=0
+    for arg in "$@"; do
+      if [ "$skip_next" -eq 1 ]; then
+        skip_next=0
+        continue
+      fi
+      case "$arg" in
+        --)
+          break
+          ;;
+        --configuration|--configuration=*|--version|--help|-h)
+          inject=0
+          break
+          ;;
+        -v)
+          # Top-level `gcloud -v` is an alias for `--version`; post-subcommand `-v`
+          # may be a subcommand flag and must still receive `--configuration`.
+          if [ "$pos_count" -eq 0 ]; then
+            inject=0
+            break
+          fi
+          continue
+          ;;
+        --format|--filter|--project|--account|--verbosity|--billing-project|--impersonate-service-account|--flags-file|--trace-token|--universe-domain)
+          # Space-separated value-taking global flags: skip the next token so its
+          # value is not misclassified as a positional subcommand.
+          skip_next=1
+          continue
+          ;;
+        -*)
+          continue
+          ;;
+      esac
+      if [ "$pos_count" -eq 0 ]; then
+        case "$arg" in
+          # Skip release-track prefixes so `gcloud alpha help` and
+          # `gcloud beta config configurations list` still match bypass rules.
+          alpha|beta) continue ;;
+          help|version|init|topic|cheat-sheet)
+            inject=0
+            break
+            ;;
+        esac
+        pos1="$arg"
+        pos_count=1
+      elif [ "$pos_count" -eq 1 ]; then
+        if [ "$pos1" = "config" ] && [ "$arg" = "configurations" ]; then
+          inject=0
+          break
+        fi
+        pos_count=2
+      fi
+    done
+  fi
+
+  if [ "$inject" -eq 1 ]; then
+    command gcloud --configuration="$GCENV_ACTIVE" "$@"
+  else
+    command gcloud "$@"
+  fi
 }
 
 # ---------------------------------------------------------------------------
